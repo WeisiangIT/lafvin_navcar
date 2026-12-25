@@ -1,0 +1,427 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>LAFVIN Rover HUD</title>
+  <script src="https://cdn.jsdelivr.net/npm/roslib@1/build/roslib.min.js"></script>
+  <style>
+    * { box-sizing: border-box; user-select: none; -webkit-user-select: none; }
+    html, body {
+      margin: 0; padding: 0; width: 100%; height: 100%;
+      background: #0b0f19; color: #f8fafc;
+      font-family: system-ui, -apple-system, sans-serif;
+      overflow: hidden; touch-action: none;
+    }
+
+    /* Full-screen background camera feed */
+    #cam-bg {
+      position: fixed; inset: 0; width: 100vw; height: 100vh;
+      object-fit: cover; z-index: 1; background: #090d16;
+    }
+
+    /* HUD Overlay Layer */
+    .hud {
+      position: fixed; inset: 0; z-index: 10;
+      display: flex; flex-direction: column; justify-content: space-between;
+      padding: env(safe-area-inset-top, 14px) env(safe-area-inset-right, 16px)
+               env(safe-area-inset-bottom, 14px) env(safe-area-inset-left, 16px);
+      pointer-events: none;
+    }
+
+    /* Top Bar */
+    .top-bar {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 8px; flex-wrap: wrap;
+    }
+    .top-left, .top-right { display: flex; align-items: center; gap: 8px; pointer-events: auto; }
+
+    .ip-box {
+      display: flex; align-items: center;
+      background: rgba(15, 23, 42, 0.72); backdrop-filter: blur(8px);
+      border: 1.5px solid rgba(255, 255, 255, 0.35); border-radius: 8px;
+      padding: 4px 8px;
+    }
+    .ip-box input {
+      background: transparent; border: none; color: #fff; font-weight: 600;
+      font-size: 0.9rem; width: 122px; outline: none; user-select: text; -webkit-user-select: text;
+    }
+    .ip-box button {
+      background: #2563eb; color: #fff; border: none; border-radius: 6px;
+      padding: 4px 8px; font-size: 0.78rem; font-weight: 700; cursor: pointer;
+    }
+
+    .pill {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 7px 12px; border-radius: 999px; font-size: 0.82rem; font-weight: 700;
+      background: rgba(15, 23, 42, 0.72); backdrop-filter: blur(8px);
+      border: 1px solid rgba(255, 255, 255, 0.2);
+    }
+    .pill.ok { background: rgba(22, 163, 74, 0.85); }
+    .pill.err { background: rgba(220, 38, 38, 0.85); }
+    .pill.CONCRETE { background: rgba(37, 99, 235, 0.88); }
+    .pill.CROSSWALK { background: rgba(22, 163, 74, 0.88); }
+    .pill.STOP { background: rgba(220, 38, 38, 0.88); }
+
+    .estop-pill {
+      background: #dc2626; color: #fff; border: 2px solid #fca5a5;
+      padding: 8px 16px; border-radius: 999px; font-weight: 800; font-size: 0.85rem;
+      cursor: pointer; box-shadow: 0 4px 14px rgba(220, 38, 38, 0.5);
+    }
+    .estop-pill.locked { background: #f59e0b; color: #111827; border-color: #fef08a; }
+
+    /* Middle VLM Floating Telemetry Chip */
+    .vlm-chip {
+      align-self: flex-end; pointer-events: auto;
+      background: rgba(15, 23, 42, 0.68); backdrop-filter: blur(6px);
+      border: 1px solid rgba(255, 255, 255, 0.16); border-radius: 10px;
+      padding: 8px 12px; font-family: monospace; font-size: 0.78rem;
+      max-width: 260px; color: #e2e8f0;
+      margin-right: 16px;
+    }
+
+    /* Bottom Controls Row (inset from corners) */
+    .bottom-row {
+      display: flex; align-items: flex-end; justify-content: space-between;
+      gap: 12px; width: 100%;
+    }
+
+    /* Left Analog Joystick (Car Movement) */
+    .joy-wrap {
+      pointer-events: auto; display: flex; flex-direction: column; align-items: center; gap: 6px;
+      margin-left: 26px; margin-bottom: 20px;
+    }
+    .joy-zone {
+      position: relative;
+      width: 132px; height: 132px; border-radius: 50%;
+      background: rgba(255, 255, 255, 0.14); backdrop-filter: blur(6px);
+      border: 2px solid rgba(255, 255, 255, 0.32);
+      display: flex; align-items: center; justify-content: center;
+      touch-action: none; cursor: grab;
+    }
+    .joy-knob {
+      width: 52px; height: 52px; border-radius: 50%;
+      background: radial-gradient(circle at 30% 30%, #60a5fa, #2563eb);
+      box-shadow: 0 4px 16px rgba(37, 99, 235, 0.7);
+      position: absolute; transform: translate(0px, 0px);
+      pointer-events: none;
+    }
+
+    /* Center Status Pill Strip */
+    .center-strip {
+      pointer-events: auto; display: flex; align-items: center; gap: 6px;
+      background: rgba(15, 23, 42, 0.75); backdrop-filter: blur(8px);
+      border: 1px solid rgba(255, 255, 255, 0.2); border-radius: 999px;
+      padding: 6px 12px; font-size: 0.78rem; font-weight: 700;
+      margin-bottom: 20px;
+    }
+    .tag-active { background: #2563eb; color: #fff; padding: 4px 10px; border-radius: 999px; }
+    .tag-muted { color: #cbd5e1; padding: 4px 8px; }
+    .ctrl-label {
+      font-size: 0.72rem; font-weight: 700; letter-spacing: 0.06em;
+      color: rgba(255, 255, 255, 0.75); text-shadow: 0 1px 4px rgba(0, 0, 0, 0.8);
+    }
+
+    /* Right Circular Touch D-Pad (Camera Pan/Tilt) */
+    .dpad-wrap {
+      pointer-events: auto; display: flex; flex-direction: column; align-items: center; gap: 6px;
+      margin-right: 26px; margin-bottom: 20px;
+    }
+    .dpad-zone {
+      display: grid;
+      grid-template-columns: repeat(3, 48px); grid-template-rows: repeat(3, 48px);
+      gap: 7px;
+    }
+    .dpad-btn {
+      width: 48px; height: 48px; border-radius: 50%;
+      background: rgba(255, 255, 255, 0.18); backdrop-filter: blur(6px);
+      border: 1.5px solid rgba(255, 255, 255, 0.35);
+      color: #fff; font-size: 1.05rem; font-weight: 800;
+      display: flex; align-items: center; justify-content: center;
+      cursor: pointer; touch-action: none;
+    }
+    .dpad-btn:active, .dpad-btn.active { background: #10b981; border-color: #6ee7b7; }
+
+    /* Compact Phone Adjustment */
+    @media (max-width: 720px) {
+      .joy-wrap { margin-left: 18px; margin-bottom: 16px; }
+      .joy-zone { width: 112px; height: 112px; }
+      .joy-knob { width: 44px; height: 44px; }
+      .dpad-wrap { margin-right: 18px; margin-bottom: 16px; }
+      .dpad-zone { grid-template-columns: repeat(3, 42px); grid-template-rows: repeat(3, 42px); gap: 5px; }
+      .dpad-btn { width: 42px; height: 42px; font-size: 0.95rem; }
+      .center-strip { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <img id="cam-bg" alt="Live Camera Stream" />
+
+  <div class="hud">
+    <!-- TOP BAR -->
+    <div class="top-bar">
+      <div class="top-left">
+        <div class="ip-box">
+          <input id="hostInput" type="text" placeholder="Laptop IP" />
+          <button onclick="connectAll()">GO</button>
+        </div>
+        <span id="connPill" class="pill err">WS: OFF</span>
+        <span id="modePill" class="pill STOP">STOP</span>
+      </div>
+      <div class="top-right">
+        <button id="estopBtn" class="estop-pill" onclick="toggleEstop()">E-STOP</button>
+      </div>
+    </div>
+
+    <!-- RIGHT TELEMETRY CHIP -->
+    <div id="vlmBox" class="vlm-chip">VLM: waiting for frames...</div>
+
+    <!-- BOTTOM CONTROLS -->
+    <div class="bottom-row">
+      <!-- Left Analog Thumbstick: Car Drive -->
+      <div class="joy-wrap">
+        <div id="joyZone" class="joy-zone">
+          <div id="joyKnob" class="joy-knob"></div>
+        </div>
+        <span class="ctrl-label">DRIVE (WASD)</span>
+      </div>
+
+      <!-- Bottom Status Pill Strip -->
+      <div class="center-strip">
+        <span id="ctrlTag" class="tag-active">IDLE</span>
+        <span id="velTag" class="tag-muted">Lin: 0.00 | Ang: 0.00</span>
+        <span id="camTag" class="tag-muted">Cam: 90°, 90°</span>
+      </div>
+
+      <!-- Right Directional Pad: Camera Pan/Tilt -->
+      <div class="dpad-wrap">
+        <div class="dpad-zone">
+          <div></div>
+          <button class="dpad-btn" id="cam-up" data-dpan="0" data-dtilt="5">▲</button>
+          <div></div>
+          <button class="dpad-btn" id="cam-left" data-dpan="5" data-dtilt="0">◀</button>
+          <button class="dpad-btn" id="cam-center" data-reset="1">⟲</button>
+          <button class="dpad-btn" id="cam-right" data-dpan="-5" data-dtilt="0">▶</button>
+          <div></div>
+          <button class="dpad-btn" id="cam-down" data-dpan="0" data-dtilt="-5">▼</button>
+          <div></div>
+        </div>
+        <span class="ctrl-label">CAMERA (ARROWS)</span>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const hostInput = document.getElementById('hostInput');
+    hostInput.value = window.location.hostname || 'localhost';
+
+    let ros = null, teleopPub = null, estopPub = null, camServoPub = null;
+    let estopLocked = false;
+    let joyCmd = null, camHold = null;
+    let panAngle = 90, tiltAngle = 90;
+    const keysHeld = new Set();
+
+    function connectAll() {
+      const host = hostInput.value.trim() || 'localhost';
+      document.getElementById('cam-bg').src = `http://${host}:8080/stream?topic=/camera/image_raw&type=mjpeg`;
+
+      if (ros) { try { ros.close(); } catch (_) {} }
+      ros = new ROSLIB.Ros({ url: `ws://${host}:9090` });
+
+      const connPill = document.getElementById('connPill');
+      ros.on('connection', () => { connPill.textContent = 'WS: LIVE'; connPill.className = 'pill ok'; });
+      ros.on('close', () => { connPill.textContent = 'WS: OFF'; connPill.className = 'pill err'; });
+      ros.on('error', () => { connPill.textContent = 'WS: ERR'; connPill.className = 'pill err'; });
+
+      const modeSub = new ROSLIB.Topic({ ros, name: '/nav_mode', messageType: 'std_msgs/String' });
+      modeSub.subscribe(msg => {
+        const el = document.getElementById('modePill');
+        el.textContent = msg.data;
+        el.className = 'pill ' + msg.data;
+      });
+
+      const vlmSub = new ROSLIB.Topic({ ros, name: '/vlm_status_json', messageType: 'std_msgs/String' });
+      vlmSub.subscribe(msg => {
+        document.getElementById('vlmBox').textContent = msg.data;
+      });
+
+      teleopPub = new ROSLIB.Topic({ ros, name: '/cmd_vel_teleop', messageType: 'geometry_msgs/Twist' });
+      estopPub = new ROSLIB.Topic({ ros, name: '/estop_lock', messageType: 'std_msgs/Bool' });
+      camServoPub = new ROSLIB.Topic({ ros, name: '/camera_servo_cmd', messageType: 'geometry_msgs/Vector3' });
+    }
+
+    function publishTwist(lin, ang, sourceLabel) {
+      document.getElementById('velTag').textContent = `Lin: ${lin.toFixed(2)} | Ang: ${ang.toFixed(2)}`;
+      document.getElementById('ctrlTag').textContent = sourceLabel;
+      if (!teleopPub) return;
+      teleopPub.publish(new ROSLIB.Message({
+        linear: { x: lin, y: 0, z: 0 },
+        angular: { x: 0, y: 0, z: ang }
+      }));
+    }
+
+    function stepCamera(dPan, dTilt, reset = false) {
+      if (reset) {
+        panAngle = 90;
+        tiltAngle = 90;
+      } else {
+        panAngle = Math.max(15, Math.min(165, panAngle + dPan));
+        tiltAngle = Math.max(30, Math.min(150, tiltAngle + dTilt));
+      }
+      document.getElementById('camTag').textContent = `Cam: ${panAngle}°, ${tiltAngle}°`;
+      if (!camServoPub) return;
+      camServoPub.publish(new ROSLIB.Message({ x: panAngle, y: tiltAngle, z: 0 }));
+    }
+
+    function toggleEstop() {
+      estopLocked = !estopLocked;
+      if (estopPub) estopPub.publish(new ROSLIB.Message({ data: estopLocked }));
+      const btn = document.getElementById('estopBtn');
+      btn.textContent = estopLocked ? 'UNLOCK' : 'E-STOP';
+      btn.classList.toggle('locked', estopLocked);
+      if (estopLocked) {
+        keysHeld.clear(); joyCmd = null; camHold = null; resetJoystick();
+        publishTwist(0, 0, 'LOCKED');
+      } else {
+        publishTwist(0, 0, 'IDLE');
+      }
+    }
+
+    // --- 1. Left Analog Joystick (Touch + Mouse Drag for Car Movement) ---
+    const joyZone = document.getElementById('joyZone');
+    const joyKnob = document.getElementById('joyKnob');
+    let joyTouchId = null, mouseDragging = false;
+
+    function updateJoystick(clientX, clientY) {
+      const rect = joyZone.getBoundingClientRect();
+      const cx = rect.left + rect.width / 2;
+      const cy = rect.top + rect.height / 2;
+      const maxR = rect.width / 2 - 22;
+      let dx = clientX - cx;
+      let dy = clientY - cy;
+      const dist = Math.hypot(dx, dy);
+      if (dist > maxR) { dx = (dx / dist) * maxR; dy = (dy / dist) * maxR; }
+      joyKnob.style.transform = `translate(${dx}px, ${dy}px)`;
+
+      const normX = dx / maxR;   // -1 (left) to +1 (right)
+      const normY = -dy / maxR;  // +1 (up) to -1 (down)
+      joyCmd = {
+        lin: +(normY * 0.30).toFixed(3),
+        ang: +(-normX * 0.90).toFixed(3)
+      };
+    }
+
+    function resetJoystick() {
+      joyTouchId = null;
+      mouseDragging = false;
+      joyKnob.style.transform = 'translate(0px, 0px)';
+      joyCmd = null;
+      publishTwist(0, 0, 'IDLE');
+    }
+
+    joyZone.addEventListener('touchstart', e => {
+      e.preventDefault();
+      const t = e.changedTouches[0];
+      joyTouchId = t.identifier;
+      updateJoystick(t.clientX, t.clientY);
+    }, { passive: false });
+
+    joyZone.addEventListener('touchmove', e => {
+      e.preventDefault();
+      for (const t of e.changedTouches) {
+        if (t.identifier === joyTouchId) updateJoystick(t.clientX, t.clientY);
+      }
+    }, { passive: false });
+
+    joyZone.addEventListener('touchend', e => {
+      for (const t of e.changedTouches) {
+        if (t.identifier === joyTouchId) resetJoystick();
+      }
+    });
+    joyZone.addEventListener('touchcancel', resetJoystick);
+
+    joyZone.addEventListener('mousedown', e => { mouseDragging = true; updateJoystick(e.clientX, e.clientY); });
+    window.addEventListener('mousemove', e => { if (mouseDragging) updateJoystick(e.clientX, e.clientY); });
+    window.addEventListener('mouseup', () => { if (mouseDragging) resetJoystick(); });
+
+    // --- 2. Right Circular D-Pad (Camera Pan/Tilt) ---
+    document.querySelectorAll('.dpad-btn').forEach(btn => {
+      const isReset = btn.dataset.reset === '1';
+      const dpan = parseFloat(btn.dataset.dpan || '0');
+      const dtilt = parseFloat(btn.dataset.dtilt || '0');
+
+      const start = e => {
+        e.preventDefault();
+        btn.classList.add('active');
+        if (isReset) {
+          stepCamera(0, 0, true);
+        } else {
+          stepCamera(dpan, dtilt);
+          camHold = { dpan, dtilt };
+        }
+      };
+      const end = e => {
+        e.preventDefault();
+        btn.classList.remove('active');
+        camHold = null;
+      };
+
+      btn.addEventListener('touchstart', start, { passive: false });
+      btn.addEventListener('touchend', end, { passive: false });
+      btn.addEventListener('mousedown', start);
+      btn.addEventListener('mouseup', end);
+      btn.addEventListener('mouseleave', end);
+    });
+
+    // --- 3. Laptop Keyboard: WASD (Drive) + Arrow Keys (Camera) + Spacebar (E-Stop) ---
+    window.addEventListener('keydown', e => {
+      if (document.activeElement === hostInput) return;
+      if (e.code === 'Space') { e.preventDefault(); if (!e.repeat) toggleEstop(); return; }
+      if (['KeyW', 'KeyA', 'KeyS', 'KeyD'].includes(e.code)) {
+        e.preventDefault();
+        keysHeld.add(e.code);
+      }
+      if (e.code === 'ArrowUp') { e.preventDefault(); stepCamera(0, 5); document.getElementById('cam-up').classList.add('active'); }
+      if (e.code === 'ArrowDown') { e.preventDefault(); stepCamera(0, -5); document.getElementById('cam-down').classList.add('active'); }
+      if (e.code === 'ArrowLeft') { e.preventDefault(); stepCamera(5, 0); document.getElementById('cam-left').classList.add('active'); }
+      if (e.code === 'ArrowRight') { e.preventDefault(); stepCamera(-5, 0); document.getElementById('cam-right').classList.add('active'); }
+      if (e.code === 'KeyC') { e.preventDefault(); stepCamera(0, 0, true); }
+    });
+
+    window.addEventListener('keyup', e => {
+      if (['KeyW', 'KeyA', 'KeyS', 'KeyD'].includes(e.code)) {
+        keysHeld.delete(e.code);
+        if (keysHeld.size === 0) publishTwist(0, 0, 'IDLE');
+      }
+      if (e.code === 'ArrowUp') document.getElementById('cam-up').classList.remove('active');
+      if (e.code === 'ArrowDown') document.getElementById('cam-down').classList.remove('active');
+      if (e.code === 'ArrowLeft') document.getElementById('cam-left').classList.remove('active');
+      if (e.code === 'ArrowRight') document.getElementById('cam-right').classList.remove('active');
+    });
+
+    window.addEventListener('blur', () => {
+      keysHeld.clear();
+      camHold = null;
+      resetJoystick();
+    });
+
+    // --- 10 Hz Control Loop ---
+    setInterval(() => {
+      if (camHold) stepCamera(camHold.dpan, camHold.dtilt);
+      if (estopLocked) return;
+
+      if (joyCmd) { publishTwist(joyCmd.lin, joyCmd.ang, 'JOYSTICK'); return; }
+      if (keysHeld.size > 0) {
+        let lin = 0, ang = 0;
+        if (keysHeld.has('KeyW')) lin += 0.25;
+        if (keysHeld.has('KeyS')) lin -= 0.20;
+        if (keysHeld.has('KeyA')) ang += 0.80;
+        if (keysHeld.has('KeyD')) ang -= 0.80;
+        publishTwist(lin, ang, 'WASD');
+      }
+    }, 100);
+
+    connectAll();
+  </script>
+</body>
+</html>

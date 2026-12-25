@@ -1,0 +1,26 @@
+# ROS 2 colcon build artifacts
+build/
+install/
+log/
+
+# Python cache & virtual environments
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Large SLAM maps, ROS bags, and test media
+*.db
+*.mcap
+*.bag
+*.mp4
+*.avi
+
+# OS / Editor files
+.DS_Store
+.vscode/
+
+# Recorded ROS bags and sample test images
+bags/
+test_images/
