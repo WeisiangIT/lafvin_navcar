@@ -1,6 +1,7 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
+  <meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-capable" content="yes">
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>LAFVIN Rover HUD</title>
@@ -423,5 +424,6 @@
 
     connectAll();
   </script>
+<button onclick="document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen({navigationUI:'hide'}).catch(()=>{})" style="position:fixed;top:10px;right:110px;z-index:9999;background:#1e293b;color:#fff;border:1px solid #475569;border-radius:999px;padding:6px 12px;font-size:12px;font-weight:700;">⛶ FULL</button>
 </body>
 </html>

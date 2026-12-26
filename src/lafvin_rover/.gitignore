@@ -1,0 +1,23 @@
+# ROS 2 colcon & Python build artifacts
+build/
+install/
+log/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Large SLAM maps, bag recordings & model weights
+*.db
+*.db-shm
+*.db-wal
+*.bag
+*.mcap
+*.pth
+*.onnx
+*.pt
+
+# Editor & OS files
+.vscode/
+.idea/
+*.swp
+.DS_Store
