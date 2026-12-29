@@ -1,13 +1,22 @@
 #!/usr/bin/env python3
-import json
+import os
+import signal
+import socket
+import subprocess
 import threading
 import rclpy
 from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy, qos_profile_sensor_data
 from sensor_msgs.msg import CompressedImage
 from geometry_msgs.msg import Twist, Vector3
+from std_msgs.msg import Bool
 from flask import Flask, render_template_string
 from flask_sock import Sock
+
+# Command to stop on BRAKE and re-run on RESUME in WSL:
+AUTONOMOUS_CMD = ["python3", os.path.expanduser("~/rover_ws/scripts/laptop_ros_bridge.py")]
+PI_IP = "100.75.117.9"
+MOTOR_PORT = 9000
 
 app = Flask(__name__)
 sock = Sock(app)
@@ -35,20 +44,18 @@ HTML_PAGE = """
     overflow: hidden;
   }
 
-  /* Full-screen zero-reencode camera canvas */
   #cam {
     position: fixed; inset: 0; width: 100vw; height: 100dvh;
     object-fit: contain; background: #000; z-index: 1;
   }
 
-  /* Top-left Fullscreen toggle button */
   .fs-btn {
     position: fixed;
     top: max(12px, env(safe-area-inset-top));
     left: max(16px, env(safe-area-inset-left));
     z-index: 11;
-    height: 36px; padding: 0 13px; border-radius: 18px;
-    background: rgba(25, 30, 40, 0.72);
+    height: 38px; padding: 0 13px; border-radius: 19px;
+    background: rgba(25, 30, 40, 0.75);
     border: 1px solid rgba(255, 255, 255, 0.18);
     color: #f0f3f8; font-size: 0.85rem; font-weight: 600;
     display: flex; align-items: center; gap: 6px;
@@ -57,24 +64,41 @@ HTML_PAGE = """
   }
   .fs-btn:active { background: rgba(66, 133, 244, 0.85); transform: scale(0.95); }
 
-  /* Minimal top-right telemetry badge */
+  .brake-btn {
+    position: fixed;
+    top: max(12px, env(safe-area-inset-top));
+    left: 50%; transform: translateX(-50%);
+    z-index: 12;
+    height: 44px; padding: 0 22px; border-radius: 22px;
+    background: rgba(220, 38, 38, 0.9);
+    border: 2px solid #fca5a5;
+    color: #ffffff; font-size: 0.95rem; font-weight: 800; letter-spacing: 0.8px;
+    display: flex; align-items: center; gap: 8px;
+    box-shadow: 0 0 20px rgba(220, 38, 38, 0.55);
+    cursor: pointer;
+  }
+  .brake-btn:active { transform: translateX(-50%) scale(0.94); }
+  .brake-btn.engaged {
+    background: rgba(22, 163, 74, 0.94);
+    border-color: #86efac;
+    box-shadow: 0 0 24px rgba(34, 197, 94, 0.7);
+  }
+
   .hud-top {
     position: fixed; top: max(12px, env(safe-area-inset-top)); right: max(16px, env(safe-area-inset-right));
     z-index: 10; font-size: 0.85rem; font-weight: 600; letter-spacing: 0.5px;
     color: rgba(255, 255, 255, 0.85); background: rgba(15, 18, 24, 0.55);
-    padding: 6px 12px; border-radius: 20px; backdrop-filter: blur(4px);
+    padding: 8px 12px; border-radius: 20px; backdrop-filter: blur(4px);
     border: 1px solid rgba(255, 255, 255, 0.12);
   }
 
-  /* Portrait orientation prompt for phones */
   .rotate-hint {
-    display: none; position: fixed; top: 56px; left: 50%; transform: translateX(-50%);
+    display: none; position: fixed; top: 64px; left: 50%; transform: translateX(-50%);
     z-index: 12; font-size: 0.78rem; color: #8be9fd; background: rgba(15, 18, 24, 0.75);
     padding: 5px 12px; border-radius: 14px; white-space: nowrap;
   }
   @media (orientation: portrait) { .rotate-hint { display: block; } }
 
-  /* LEFT: Analog Virtual Joystick */
   .joy-zone {
     position: fixed;
     left: max(28px, env(safe-area-inset-left));
@@ -104,7 +128,6 @@ HTML_PAGE = """
   }
   .joy-knob.dragging { transition: none; }
 
-  /* RIGHT: Camera Pan/Tilt Pad */
   .cam-pad {
     position: fixed;
     right: max(28px, env(safe-area-inset-right));
@@ -136,10 +159,10 @@ HTML_PAGE = """
   <canvas id="cam" width="640" height="480"></canvas>
 
   <button class="fs-btn" id="fs-btn">⛶ Fullscreen</button>
+  <button class="brake-btn" id="brake-btn">🛑 BRAKE</button>
   <div class="rotate-hint">Rotate phone to landscape for best control</div>
   <div class="hud-top" id="hud">FPS: 0 | Connecting...</div>
 
-  <!-- Left Analog Joystick -->
   <div class="joy-zone" id="joy-zone">
     <span class="chev up">▲</span>
     <span class="chev down">▼</span>
@@ -148,7 +171,6 @@ HTML_PAGE = """
     <div class="joy-knob" id="joy-knob"></div>
   </div>
 
-  <!-- Right Camera Adjustment Pad -->
   <div class="cam-pad">
     <div></div>
     <button class="cam-btn" data-pan="0" data-tilt="1" id="cam-up">↑</button>
@@ -166,27 +188,21 @@ HTML_PAGE = """
   const ctx = canvas.getContext('2d');
   const hudEl = document.getElementById('hud');
   const fsBtn = document.getElementById('fs-btn');
+  const brakeBtn = document.getElementById('brake-btn');
 
-  // --- Fullscreen Toggle (Hides Android/Chrome top & bottom browser bars) ---
   async function toggleFullscreen() {
     const docEl = document.documentElement;
     const isFs = document.fullscreenElement || document.webkitFullscreenElement;
     try {
       if (!isFs) {
-        if (docEl.requestFullscreen) {
-          await docEl.requestFullscreen({ navigationUI: 'hide' });
-        } else if (docEl.webkitRequestFullscreen) {
-          docEl.webkitRequestFullscreen();
-        }
+        if (docEl.requestFullscreen) await docEl.requestFullscreen({ navigationUI: 'hide' });
+        else if (docEl.webkitRequestFullscreen) docEl.webkitRequestFullscreen();
         if (screen.orientation && screen.orientation.lock) {
           screen.orientation.lock('landscape').catch(() => {});
         }
       } else {
-        if (document.exitFullscreen) {
-          await document.exitFullscreen();
-        } else if (document.webkitExitFullscreen) {
-          document.webkitExitFullscreen();
-        }
+        if (document.exitFullscreen) await document.exitFullscreen();
+        else if (document.webkitExitFullscreen) document.webkitExitFullscreen();
       }
     } catch (_) {
       window.scrollTo(0, 1);
@@ -201,22 +217,20 @@ HTML_PAGE = """
   document.addEventListener('fullscreenchange', updateFsLabel);
   document.addEventListener('webkitfullscreenchange', updateFsLabel);
 
-  // --- WebSocket Video + Control ---
-  let decoding = false, frames = 0, fps = 0, wsConnected = false;
+  const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+  let decoding = false, frames = 0, fps = 0, vidConnected = false, ctrlConnected = false;
+
   setInterval(() => {
     fps = frames;
     frames = 0;
-    hudEl.textContent = wsConnected ? `FPS: ${fps}` : 'DISCONNECTED';
+    hudEl.textContent = (vidConnected && ctrlConnected) ? `FPS: ${fps}` : 'DISCONNECTED';
   }, 1000);
 
-  const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
-  const ws = new WebSocket(proto + location.host + '/ws');
-  ws.binaryType = 'blob';
-
-  ws.onopen = () => { wsConnected = true; hudEl.textContent = 'FPS: 0'; };
-  ws.onclose = () => { wsConnected = false; hudEl.textContent = 'DISCONNECTED'; };
-
-  ws.onmessage = async (event) => {
+  const wsVid = new WebSocket(proto + location.host + '/ws/video');
+  wsVid.binaryType = 'blob';
+  wsVid.onopen = () => { vidConnected = true; };
+  wsVid.onclose = () => { vidConnected = false; };
+  wsVid.onmessage = async (event) => {
     if (decoding) return;
     decoding = true;
     try {
@@ -232,39 +246,71 @@ HTML_PAGE = """
     decoding = false;
   };
 
-  function sendPacket(payload) {
-    if (ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify(payload));
+  const wsCtrl = new WebSocket(proto + location.host + '/ws/ctrl');
+  wsCtrl.onopen = () => { ctrlConnected = true; };
+  wsCtrl.onclose = () => { ctrlConnected = false; };
+
+  function sendCtrl(msg, priority = false) {
+    if (wsCtrl.readyState === WebSocket.OPEN) {
+      if (priority || wsCtrl.bufferedAmount < 64) {
+        wsCtrl.send(msg);
+      }
     }
   }
+
+  // --- BRAKE (Kill Script) / RESUME (Re-run Script) ---
+  let estopEngaged = false;
+  function setEstop(engaged) {
+    estopEngaged = engaged;
+    if (estopEngaged) {
+      stopDriveLoop();
+      brakeBtn.classList.add('engaged');
+      brakeBtn.textContent = '▶ RESUME';
+      sendCtrl('E:1', true);
+    } else {
+      brakeBtn.classList.remove('engaged');
+      brakeBtn.textContent = '🛑 BRAKE';
+      sendCtrl('E:0', true);
+    }
+  }
+
+  brakeBtn.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setEstop(!estopEngaged);
+  });
 
   // --- Left Analog Touch Joystick ---
   const joyZone = document.getElementById('joy-zone');
   const joyKnob = document.getElementById('joy-knob');
   const maxRadius = 48;
   let activeTouchId = null;
-  let curLin = 0, curAng = 0, driveTimer = null;
+  let curLin = 0, curAng = 0, isDriving = false, driveTimer = null;
 
   function startDriveLoop() {
-    sendPacket({ type: 'drive', linear: curLin, angular: curAng });
-    if (!driveTimer) {
-      driveTimer = setInterval(() => {
-        sendPacket({ type: 'drive', linear: curLin, angular: curAng });
-      }, 65);
-    }
+    if (estopEngaged || isDriving) return;
+    isDriving = true;
+    sendCtrl(`D:${curLin},${curAng}`);
+    driveTimer = setInterval(() => {
+      if (isDriving && !estopEngaged) {
+        sendCtrl(`D:${curLin},${curAng}`);
+      }
+    }, 50);
   }
 
   function stopDriveLoop() {
+    isDriving = false;
     clearInterval(driveTimer);
     driveTimer = null;
     curLin = 0;
     curAng = 0;
     joyKnob.classList.remove('dragging');
     joyKnob.style.transform = 'translate(0px, 0px)';
-    sendPacket({ type: 'drive', linear: 0, angular: 0 });
+    sendCtrl('D:0,0', true);
+    setTimeout(() => { if (!isDriving) sendCtrl('D:0,0', true); }, 35);
   }
 
-  function updateJoystickFromPoint(clientX, clientY) {
+  function updateJoystickState(clientX, clientY) {
     const rect = joyZone.getBoundingClientRect();
     const cx = rect.left + rect.width / 2;
     const cy = rect.top + rect.height / 2;
@@ -280,9 +326,8 @@ HTML_PAGE = """
     const normX = Math.abs(dx / maxRadius) < 0.12 ? 0 : (dx / maxRadius);
     const normY = Math.abs(dy / maxRadius) < 0.12 ? 0 : (-dy / maxRadius);
 
-    curLin = parseFloat((normY * 0.7).toFixed(3));
-    curAng = parseFloat((-normX * 1.2).toFixed(3));
-    startDriveLoop();
+    curLin = parseFloat((normY * 0.7).toFixed(2));
+    curAng = parseFloat((-normX * 1.2).toFixed(2));
   }
 
   joyZone.addEventListener('touchstart', (e) => {
@@ -291,7 +336,8 @@ HTML_PAGE = """
       const t = e.changedTouches[0];
       activeTouchId = t.identifier;
       joyKnob.classList.add('dragging');
-      updateJoystickFromPoint(t.clientX, t.clientY);
+      updateJoystickState(t.clientX, t.clientY);
+      startDriveLoop();
     }
   }, { passive: false });
 
@@ -299,7 +345,7 @@ HTML_PAGE = """
     if (activeTouchId === null) return;
     for (const t of e.changedTouches) {
       if (t.identifier === activeTouchId) {
-        updateJoystickFromPoint(t.clientX, t.clientY);
+        updateJoystickState(t.clientX, t.clientY);
         break;
       }
     }
@@ -322,12 +368,13 @@ HTML_PAGE = """
   joyZone.addEventListener('mousedown', (e) => {
     mouseDragging = true;
     joyKnob.classList.add('dragging');
-    updateJoystickFromPoint(e.clientX, e.clientY);
+    updateJoystickState(e.clientX, e.clientY);
+    startDriveLoop();
   });
-  window.addEventListener('mousemove', (e) => { if (mouseDragging) updateJoystickFromPoint(e.clientX, e.clientY); });
+  window.addEventListener('mousemove', (e) => { if (mouseDragging) updateJoystickState(e.clientX, e.clientY); });
   window.addEventListener('mouseup', () => { if (mouseDragging) { mouseDragging = false; stopDriveLoop(); } });
 
-  // --- Laptop WASD Keyboard Hold-to-Drive ---
+  // --- Laptop WASD + Spacebar Brake ---
   const heldKeys = new Set();
   function recomputeKeyboardDrive() {
     let lin = 0, ang = 0;
@@ -348,7 +395,7 @@ HTML_PAGE = """
 
   window.addEventListener('keydown', (e) => {
     const k = e.key.toLowerCase();
-    if (k === ' ') { e.preventDefault(); heldKeys.clear(); stopDriveLoop(); return; }
+    if (k === ' ') { e.preventDefault(); heldKeys.clear(); setEstop(!estopEngaged); return; }
     if (['w', 'a', 's', 'd', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright'].includes(k) && !heldKeys.has(k)) {
       heldKeys.add(k);
       recomputeKeyboardDrive();
@@ -366,12 +413,12 @@ HTML_PAGE = """
   // --- Right Camera Pan/Tilt Controls ---
   let panAngle = 90, tiltAngle = 90, camTimer = null;
   function sendCameraAngle() {
-    sendPacket({ type: 'camera', pan: panAngle, tilt: tiltAngle });
+    sendCtrl(`C:${panAngle},${tiltAngle}`, true);
   }
 
   document.querySelectorAll('.cam-btn[data-pan]').forEach(btn => {
-    const dPan = parseInt(btn.dataset.pan, 10) * 4;
-    const dTilt = parseInt(btn.dataset.tilt, 10) * 4;
+    const dPan = parseInt(btn.dataset.pan, 10) * 5;
+    const dTilt = parseInt(btn.dataset.tilt, 10) * 5;
     const step = () => {
       panAngle = Math.max(0, Math.min(180, panAngle + dPan));
       tiltAngle = Math.max(0, Math.min(180, tiltAngle + dTilt));
@@ -398,11 +445,15 @@ HTML_PAGE = """
     btn.addEventListener('mouseleave', end);
   });
 
-  document.getElementById('cam-reset').addEventListener('click', () => {
+  const resetBtn = document.getElementById('cam-reset');
+  const doReset = (e) => {
+    e.preventDefault();
     panAngle = 90;
     tiltAngle = 90;
     sendCameraAngle();
-  });
+  };
+  resetBtn.addEventListener('touchstart', doReset, { passive: false });
+  resetBtn.addEventListener('click', doReset);
 </script>
 </body>
 </html>
@@ -411,14 +462,56 @@ HTML_PAGE = """
 class WebDashboardNode(Node):
     def __init__(self):
         super().__init__('ros_web_dashboard')
+        latched_qos = QoSProfile(
+            depth=1,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL
+        )
         self.cmd_pub = self.create_publisher(Twist, '/cmd_vel', 10)
         self.cam_pub = self.create_publisher(Vector3, '/camera/gimbal', 10)
+        self.estop_pub = self.create_publisher(Bool, '/estop', latched_qos)
         self.sub = self.create_subscription(
             CompressedImage,
             '/camera/image_raw/compressed',
             self.comp_cb,
             qos_profile_sensor_data
         )
+
+        self.udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.proc_lock = threading.Lock()
+        self.managed_proc = None
+        self.start_managed_script()
+
+    def start_managed_script(self):
+        with self.proc_lock:
+            if self.managed_proc is not None and self.managed_proc.poll() is None:
+                return
+            self.get_logger().info(f"Starting script in WSL: {' '.join(AUTONOMOUS_CMD)}")
+            self.managed_proc = subprocess.Popen(
+                AUTONOMOUS_CMD,
+                start_new_session=True
+            )
+
+    def stop_managed_script(self):
+        # 1. Immediately halt Pi motors directly via UDP
+        try:
+            self.udp_sock.sendto(b"0.000,0.000", (PI_IP, MOTOR_PORT))
+        except Exception:
+            pass
+
+        # 2. Terminate the running script cleanly
+        with self.proc_lock:
+            if self.managed_proc is not None and self.managed_proc.poll() is None:
+                self.get_logger().warning("BRAKE pressed: Terminating running script...")
+                try:
+                    os.killpg(os.getpgid(self.managed_proc.pid), signal.SIGTERM)
+                    self.managed_proc.wait(timeout=2.0)
+                except Exception:
+                    try:
+                        os.killpg(os.getpgid(self.managed_proc.pid), signal.SIGKILL)
+                    except Exception:
+                        pass
+            self.managed_proc = None
 
     def comp_cb(self, msg):
         global latest_jpeg, frame_seq
@@ -440,45 +533,60 @@ class WebDashboardNode(Node):
         msg.y = float(tilt)
         self.cam_pub.publish(msg)
 
+    def handle_estop(self, engaged):
+        msg = Bool()
+        msg.data = bool(engaged)
+        self.estop_pub.publish(msg)
+        if engaged:
+            self.publish_vel(0.0, 0.0)
+            self.stop_managed_script()
+        else:
+            self.start_managed_script()
+
+def enable_tcp_nodelay(ws):
+    try:
+        ws.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except Exception:
+        pass
+
 @app.route('/')
 def index():
     return render_template_string(HTML_PAGE)
 
-@sock.route('/ws')
-def ws_handler(ws):
-    stop_evt = threading.Event()
-    def sender():
-        last_sent = -1
-        while not stop_evt.is_set():
+@sock.route('/ws/video')
+def ws_video(ws):
+    enable_tcp_nodelay(ws)
+    last_sent = -1
+    try:
+        while True:
             with frame_cond:
-                frame_cond.wait_for(lambda: frame_seq != last_sent or stop_evt.is_set(), timeout=0.5)
-                if stop_evt.is_set():
-                    break
+                frame_cond.wait_for(lambda: frame_seq != last_sent, timeout=0.5)
                 data = latest_jpeg
                 last_sent = frame_seq
             if data:
-                try:
-                    ws.send(data)
-                except Exception:
-                    break
-    threading.Thread(target=sender, daemon=True).start()
+                ws.send(data)
+    except Exception:
+        pass
 
+@sock.route('/ws/ctrl')
+def ws_ctrl(ws):
+    enable_tcp_nodelay(ws)
     try:
         while True:
             msg = ws.receive()
             if msg is None:
                 break
-            data = json.loads(msg)
             if ros_node is None:
                 continue
-            if data.get('type') == 'camera':
-                ros_node.publish_cam(data.get('pan', 90), data.get('tilt', 90))
-            else:
-                ros_node.publish_vel(data.get('linear', 0.0), data.get('angular', 0.0))
+            if msg.startswith('D:'):
+                lin_s, ang_s = msg[2:].split(',', 1)
+                ros_node.publish_vel(float(lin_s), float(ang_s))
+            elif msg.startswith('C:'):
+                pan_s, tilt_s = msg[2:].split(',', 1)
+                ros_node.publish_cam(float(pan_s), float(tilt_s))
+            elif msg.startswith('E:'):
+                ros_node.handle_estop(msg[2:].strip() == '1')
     finally:
-        stop_evt.set()
-        with frame_cond:
-            frame_cond.notify_all()
         if ros_node is not None:
             ros_node.publish_vel(0.0, 0.0)
 
@@ -490,7 +598,7 @@ def main():
     try:
         app.run(host='0.0.0.0', port=5000, threaded=True)
     finally:
-        ros_node.publish_vel(0.0, 0.0)
+        ros_node.stop_managed_script()
         ros_node.destroy_node()
         rclpy.shutdown()
 
