@@ -13,7 +13,6 @@ from std_msgs.msg import Bool
 from flask import Flask, render_template_string
 from flask_sock import Sock
 
-# Command to stop on BRAKE and re-run on RESUME in WSL:
 AUTONOMOUS_CMD = ["python3", os.path.expanduser("~/rover_ws/scripts/laptop_ros_bridge.py")]
 PI_IP = "100.75.117.9"
 MOTOR_PORT = 9000
@@ -99,32 +98,60 @@ HTML_PAGE = """
   }
   @media (orientation: portrait) { .rotate-hint { display: block; } }
 
+  /* 8-Sector Fixed Steering Pad */
   .joy-zone {
     position: fixed;
-    left: max(28px, env(safe-area-inset-left));
-    bottom: max(26px, env(safe-area-inset-bottom));
-    width: 156px; height: 156px; z-index: 10;
+    left: max(24px, env(safe-area-inset-left));
+    bottom: max(22px, env(safe-area-inset-bottom));
+    width: 174px; height: 174px; z-index: 10;
+    border-radius: 26px;
+    background: rgba(18, 22, 30, 0.78);
+    border: 2px solid rgba(255, 255, 255, 0.16);
+    box-shadow: 0 0 28px rgba(0, 0, 0, 0.7);
+    backdrop-filter: blur(4px);
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    grid-template-rows: repeat(3, 1fr);
+    gap: 4px;
+    padding: 6px;
+  }
+
+  .sector {
+    border-radius: 12px;
+    background: rgba(38, 45, 58, 0.62);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    color: rgba(215, 228, 248, 0.8);
+    font-size: 13px; font-weight: 800;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    line-height: 1.05;
+    pointer-events: none;
+    transition: background 0.06s, border-color 0.06s, color 0.06s;
+  }
+  .sector small { font-size: 8.5px; font-weight: 700; opacity: 0.75; letter-spacing: 0.3px; }
+  .sector.active {
+    background: rgba(59, 130, 246, 0.85);
+    border-color: #93c5fd;
+    color: #ffffff;
+    box-shadow: 0 0 12px rgba(59, 130, 246, 0.65);
+  }
+  .sector-center {
     border-radius: 50%;
-    background: radial-gradient(circle, rgba(38, 43, 54, 0.72) 0%, rgba(22, 25, 32, 0.82) 70%);
-    border: 2px solid rgba(255, 255, 255, 0.14);
-    box-shadow: 0 0 28px rgba(0, 0, 0, 0.65);
-    display: flex; align-items: center; justify-content: center;
+    background: rgba(15, 18, 25, 0.55);
+    border: 1px dashed rgba(255, 255, 255, 0.15);
+    pointer-events: none;
   }
-  .chev {
-    position: absolute; color: #3a7bd5; font-size: 14px; font-weight: 900; opacity: 0.75; pointer-events: none;
-  }
-  .chev.up { top: 10px; }
-  .chev.down { bottom: 10px; }
-  .chev.left { left: 12px; }
-  .chev.right { right: 12px; }
 
   .joy-knob {
-    width: 62px; height: 62px; border-radius: 50%;
-    background: radial-gradient(circle at 35% 35%, #5b9cf6, #2d5fa8);
-    box-shadow: 0 0 20px rgba(74, 144, 226, 0.75), inset 0 2px 4px rgba(255, 255, 255, 0.35);
+    position: absolute;
+    left: 50%; top: 50%;
+    width: 52px; height: 52px; margin-left: -26px; margin-top: -26px;
+    border-radius: 50%;
+    background: radial-gradient(circle at 35% 35%, #60a5fa, #1d4ed8);
+    box-shadow: 0 0 18px rgba(59, 130, 246, 0.8), inset 0 2px 4px rgba(255, 255, 255, 0.4);
     transform: translate(0px, 0px);
-    transition: transform 0.06s ease-out;
+    transition: transform 0.07s ease-out;
     pointer-events: none;
+    z-index: 3;
   }
   .joy-knob.dragging { transition: none; }
 
@@ -161,13 +188,18 @@ HTML_PAGE = """
   <button class="fs-btn" id="fs-btn">⛶ Fullscreen</button>
   <button class="brake-btn" id="brake-btn">🛑 BRAKE</button>
   <div class="rotate-hint">Rotate phone to landscape for best control</div>
-  <div class="hud-top" id="hud">FPS: 0 | Connecting...</div>
+  <div class="hud-top" id="hud">FPS: 0 | STOP</div>
 
   <div class="joy-zone" id="joy-zone">
-    <span class="chev up">▲</span>
-    <span class="chev down">▼</span>
-    <span class="chev left">◀</span>
-    <span class="chev right">▶</span>
+    <div class="sector" id="sec-FL">↖<small>FWD-L</small></div>
+    <div class="sector" id="sec-F">▲<small>FWD</small></div>
+    <div class="sector" id="sec-FR">↗<small>FWD-R</small></div>
+    <div class="sector" id="sec-L">◀<small>LEFT</small></div>
+    <div class="sector-center"></div>
+    <div class="sector" id="sec-R">▶<small>RIGHT</small></div>
+    <div class="sector" id="sec-RL">↙<small>REV-L</small></div>
+    <div class="sector" id="sec-RVS">▼<small>REV</small></div>
+    <div class="sector" id="sec-RR">↘<small>REV-R</small></div>
     <div class="joy-knob" id="joy-knob"></div>
   </div>
 
@@ -219,11 +251,12 @@ HTML_PAGE = """
 
   const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
   let decoding = false, frames = 0, fps = 0, vidConnected = false, ctrlConnected = false;
+  let activeSectorName = 'STOP';
 
   setInterval(() => {
     fps = frames;
     frames = 0;
-    hudEl.textContent = (vidConnected && ctrlConnected) ? `FPS: ${fps}` : 'DISCONNECTED';
+    hudEl.textContent = (vidConnected && ctrlConnected) ? `FPS: ${fps} | ${activeSectorName}` : 'DISCONNECTED';
   }, 1000);
 
   const wsVid = new WebSocket(proto + location.host + '/ws/video');
@@ -252,7 +285,7 @@ HTML_PAGE = """
 
   function sendCtrl(msg, priority = false) {
     if (wsCtrl.readyState === WebSocket.OPEN) {
-      if (priority || wsCtrl.bufferedAmount < 64) {
+      if (priority || wsCtrl.bufferedAmount === 0) {
         wsCtrl.send(msg);
       }
     }
@@ -280,34 +313,76 @@ HTML_PAGE = """
     setEstop(!estopEngaged);
   });
 
-  // --- Left Analog Touch Joystick ---
+  // --- 8 Fixed Directional Sectors (Exact 0.00 angular on F and RVS) ---
+  const SECTORS = {
+    STOP: { id: null,      lin:  0.00, ang:  0.00, kx:   0, ky:   0 },
+    F:    { id: 'sec-F',   lin:  0.60, ang:  0.00, kx:   0, ky: -52 },
+    FR:   { id: 'sec-FR',  lin:  0.55, ang: -0.85, kx:  52, ky: -52 },
+    R:    { id: 'sec-R',   lin:  0.00, ang: -1.00, kx:  52, ky:   0 },
+    RR:   { id: 'sec-RR',  lin: -0.55, ang:  0.85, kx:  52, ky:  52 },
+    RVS:  { id: 'sec-RVS', lin: -0.60, ang:  0.00, kx:   0, ky:  52 },
+    RL:   { id: 'sec-RL',  lin: -0.55, ang: -0.85, kx: -52, ky:  52 },
+    L:    { id: 'sec-L',   lin:  0.00, ang:  1.00, kx: -52, ky:   0 },
+    FL:   { id: 'sec-FL',  lin:  0.55, ang:  0.85, kx: -52, ky: -52 }
+  };
+
   const joyZone = document.getElementById('joy-zone');
   const joyKnob = document.getElementById('joy-knob');
-  const maxRadius = 48;
+  const maxRadius = 56;
+  const deadzoneRadius = 16;
   let activeTouchId = null;
   let curLin = 0, curAng = 0, isDriving = false, driveTimer = null;
 
-  function startDriveLoop() {
-    if (estopEngaged || isDriving) return;
-    isDriving = true;
-    sendCtrl(`D:${curLin},${curAng}`);
-    driveTimer = setInterval(() => {
-      if (isDriving && !estopEngaged) {
-        sendCtrl(`D:${curLin},${curAng}`);
-      }
-    }, 50);
+  function applySector(key, snapKnob = false) {
+    const s = SECTORS[key] || SECTORS.STOP;
+    activeSectorName = key;
+    curLin = s.lin;
+    curAng = s.ang;
+
+    document.querySelectorAll('.sector').forEach(el => el.classList.remove('active'));
+    if (s.id) {
+      const el = document.getElementById(s.id);
+      if (el) el.classList.add('active');
+    }
+    if (snapKnob) {
+      joyKnob.style.transform = `translate(${s.kx}px, ${s.ky}px)`;
+    }
   }
 
-  function stopDriveLoop() {
+  let lastSentCmd = '';
+  function startDriveLoop() {
+    if (estopEngaged) return;
+    if (curLin === 0 && curAng === 0) {
+      if (isDriving) stopDriveLoop(false);
+      return;
+    }
+    const cmd = `D:${curLin.toFixed(2)},${curAng.toFixed(2)}`;
+    if (cmd !== lastSentCmd) {
+      lastSentCmd = cmd;
+      sendCtrl(cmd, true);
+    }
+    if (!isDriving) {
+      isDriving = true;
+      driveTimer = setInterval(() => {
+        if (isDriving && !estopEngaged) {
+          sendCtrl(`D:${curLin.toFixed(2)},${curAng.toFixed(2)}`, false);
+        }
+      }, 150);
+    }
+  }
+
+  function stopDriveLoop(resetKnob = true) {
     isDriving = false;
     clearInterval(driveTimer);
     driveTimer = null;
-    curLin = 0;
-    curAng = 0;
-    joyKnob.classList.remove('dragging');
-    joyKnob.style.transform = 'translate(0px, 0px)';
-    sendCtrl('D:0,0', true);
-    setTimeout(() => { if (!isDriving) sendCtrl('D:0,0', true); }, 35);
+    lastSentCmd = 'D:0.00,0.00';
+    applySector('STOP', resetKnob);
+    if (resetKnob) {
+      joyKnob.classList.remove('dragging');
+      joyKnob.style.transform = 'translate(0px, 0px)';
+    }
+    sendCtrl('D:0.00,0.00', true);
+    setTimeout(() => { if (!isDriving) sendCtrl('D:0.00,0.00', true); }, 35);
   }
 
   function updateJoystickState(clientX, clientY) {
@@ -317,17 +392,34 @@ HTML_PAGE = """
     let dx = clientX - cx;
     let dy = clientY - cy;
     const dist = Math.hypot(dx, dy);
+
+    let clampedX = dx, clampedY = dy;
     if (dist > maxRadius) {
-      dx = (dx / dist) * maxRadius;
-      dy = (dy / dist) * maxRadius;
+      clampedX = (dx / dist) * maxRadius;
+      clampedY = (dy / dist) * maxRadius;
     }
-    joyKnob.style.transform = `translate(${dx}px, ${dy}px)`;
+    joyKnob.style.transform = `translate(${clampedX}px, ${clampedY}px)`;
 
-    const normX = Math.abs(dx / maxRadius) < 0.12 ? 0 : (dx / maxRadius);
-    const normY = Math.abs(dy / maxRadius) < 0.12 ? 0 : (-dy / maxRadius);
+    if (dist < deadzoneRadius) {
+      applySector('STOP', false);
+      stopDriveLoop(false);
+      return;
+    }
 
-    curLin = parseFloat((normY * 0.7).toFixed(2));
-    curAng = parseFloat((-normX * 1.2).toFixed(2));
+    // Angle in degrees: 0 = Up (Forward), 90 = Right, 180/-180 = Down (Reverse), -90 = Left
+    const deg = Math.atan2(dx, -dy) * (180 / Math.PI);
+    let sectorKey = 'STOP';
+    if (deg >= -22.5 && deg < 22.5)        sectorKey = 'F';
+    else if (deg >= 22.5 && deg < 67.5)    sectorKey = 'FR';
+    else if (deg >= 67.5 && deg < 112.5)   sectorKey = 'R';
+    else if (deg >= 112.5 && deg < 157.5)  sectorKey = 'RR';
+    else if (deg >= 157.5 || deg < -157.5) sectorKey = 'RVS';
+    else if (deg >= -157.5 && deg < -112.5) sectorKey = 'RL';
+    else if (deg >= -112.5 && deg < -67.5)  sectorKey = 'L';
+    else if (deg >= -67.5 && deg < -22.5)   sectorKey = 'FL';
+
+    applySector(sectorKey, false);
+    startDriveLoop();
   }
 
   joyZone.addEventListener('touchstart', (e) => {
@@ -337,7 +429,6 @@ HTML_PAGE = """
       activeTouchId = t.identifier;
       joyKnob.classList.add('dragging');
       updateJoystickState(t.clientX, t.clientY);
-      startDriveLoop();
     }
   }, { passive: false });
 
@@ -356,7 +447,7 @@ HTML_PAGE = """
     for (const t of e.changedTouches) {
       if (t.identifier === activeTouchId) {
         activeTouchId = null;
-        stopDriveLoop();
+        stopDriveLoop(true);
         break;
       }
     }
@@ -369,27 +460,38 @@ HTML_PAGE = """
     mouseDragging = true;
     joyKnob.classList.add('dragging');
     updateJoystickState(e.clientX, e.clientY);
-    startDriveLoop();
   });
   window.addEventListener('mousemove', (e) => { if (mouseDragging) updateJoystickState(e.clientX, e.clientY); });
-  window.addEventListener('mouseup', () => { if (mouseDragging) { mouseDragging = false; stopDriveLoop(); } });
+  window.addEventListener('mouseup', () => { if (mouseDragging) { mouseDragging = false; stopDriveLoop(true); } });
 
-  // --- Laptop WASD + Spacebar Brake ---
+  // --- Laptop WASD + Spacebar Brake (Mapped to the exact same 8 fixed sectors) ---
   const heldKeys = new Set();
   function recomputeKeyboardDrive() {
-    let lin = 0, ang = 0;
-    if (heldKeys.has('w') || heldKeys.has('arrowup')) lin += 0.5;
-    if (heldKeys.has('s') || heldKeys.has('arrowdown')) lin -= 0.5;
-    if (heldKeys.has('a') || heldKeys.has('arrowleft')) ang += 1.0;
-    if (heldKeys.has('d') || heldKeys.has('arrowright')) ang -= 1.0;
+    const up = heldKeys.has('w') || heldKeys.has('arrowup');
+    const down = heldKeys.has('s') || heldKeys.has('arrowdown');
+    const left = heldKeys.has('a') || heldKeys.has('arrowleft');
+    const right = heldKeys.has('d') || heldKeys.has('arrowright');
 
-    joyKnob.style.transform = `translate(${-ang * 32}px, ${-lin * 64}px)`;
-    if (lin !== 0 || ang !== 0) {
-      curLin = lin;
-      curAng = ang;
-      startDriveLoop();
+    let sectorKey = 'STOP';
+    if (up && !down) {
+      if (left && !right) sectorKey = 'FL';
+      else if (right && !left) sectorKey = 'FR';
+      else sectorKey = 'F';
+    } else if (down && !up) {
+      if (left && !right) sectorKey = 'RL';
+      else if (right && !left) sectorKey = 'RR';
+      else sectorKey = 'RVS';
+    } else if (left && !right) {
+      sectorKey = 'L';
+    } else if (right && !left) {
+      sectorKey = 'R';
+    }
+
+    if (sectorKey === 'STOP') {
+      stopDriveLoop(true);
     } else {
-      stopDriveLoop();
+      applySector(sectorKey, true);
+      startDriveLoop();
     }
   }
 
@@ -408,7 +510,7 @@ HTML_PAGE = """
       recomputeKeyboardDrive();
     }
   });
-  window.addEventListener('blur', () => { heldKeys.clear(); stopDriveLoop(); });
+  window.addEventListener('blur', () => { heldKeys.clear(); stopDriveLoop(true); });
 
   // --- Right Camera Pan/Tilt Controls ---
   let panAngle = 90, tiltAngle = 90, camTimer = null;
@@ -493,13 +595,11 @@ class WebDashboardNode(Node):
             )
 
     def stop_managed_script(self):
-        # 1. Immediately halt Pi motors directly via UDP
         try:
             self.udp_sock.sendto(b"0.000,0.000", (PI_IP, MOTOR_PORT))
         except Exception:
             pass
 
-        # 2. Terminate the running script cleanly
         with self.proc_lock:
             if self.managed_proc is not None and self.managed_proc.poll() is None:
                 self.get_logger().warning("BRAKE pressed: Terminating running script...")
